@@ -2,6 +2,7 @@ import { useState } from "react";
 import client from "../api/client";
 import { useToast } from "../context/ToastContext";
 import Spinner from "../components/Spinner";
+import AsistenteIA from "../components/AsistenteIA";
 
 function useFormState(initial) {
   const [valores, setValores] = useState(initial);
@@ -240,6 +241,10 @@ export default function Admin() {
           </form>
         </section>
       </div>
+
+      <AsistenteIA />
+
     </div>
   );
 }
+
