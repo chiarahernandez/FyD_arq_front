@@ -6,28 +6,7 @@ import ProductCard from "../components/ProductCard";
 import Spinner from "../components/Spinner";
 import BlockchainBadge from "../components/BlockchainBadge";
 
-const HISTORIAL_KEY_PREFIJO = "uchfyd_pedidos_sesion";
 const PEDIDOS_POR_PAGINA = 15;
-
-// El historial local se guarda por usuario (sub del JWT): sessionStorage es
-// compartido por pestaña, así que si dos cuentas distintas inician sesión en
-// la misma pestaña (logout + login de otro usuario) no deben ver el
-// historial de pedidos de la cuenta anterior.
-function leerHistorial(clave) {
-  try {
-    return JSON.parse(sessionStorage.getItem(clave) || "[]");
-  } catch {
-    return [];
-  }
-}
-
-function guardarHistorial(clave, lista) {
-  try {
-    sessionStorage.setItem(clave, JSON.stringify(lista));
-  } catch {
-    /* noop */
-  }
-}
 
 function formatearFecha(valor) {
   if (!valor) return "—";
@@ -40,24 +19,53 @@ export default function Catalogo() {
   const { usuario } = useAuth();
   const esAdmin = usuario?.rol === "admin";
 
-  const historialKey = usuario?.sub
-    ? `${HISTORIAL_KEY_PREFIJO}_${usuario.sub}`
-    : HISTORIAL_KEY_PREFIJO;
-
   const [articulos, setArticulos] = useState([]);
   const [cargando, setCargando] = useState(true);
   const [errorCarga, setErrorCarga] = useState("");
-  const [historial, setHistorial] = useState(() => leerHistorial(historialKey));
 
-  // Si cambia el usuario logueado en esta misma pestaña, recargamos el
-  // historial correspondiente a esa cuenta (y no el de la anterior).
-  useEffect(() => {
-    setHistorial(leerHistorial(historialKey));
-  }, [historialKey]);
+  // Historial real de pedidos del usuario logueado (consulta al backend,
+  // ya no vive solo en el navegador — así se ve el historial completo de
+  // la cuenta, no solo lo pedido en la pestaña actual).
+  const [misPedidos, setMisPedidos] = useState([]);
+  const [misPedidosCargando, setMisPedidosCargando] = useState(false);
+  const [misPedidosError, setMisPedidosError] = useState("");
+
+  // Ids pedidos recién creados en esta carga de página: el badge de
+  // blockchain espera a que aparezcan en la cola en vez de mostrarlos como
+  // "Sin registro" apenas se crean (ver BlockchainBadge). No necesita
+  // persistir entre recargas, solo durante la sesión de uso actual.
+  const [recienCreados, setRecienCreados] = useState(() => new Set());
 
   // --- Pestaña activa del box de pedidos: los admin arrancan viendo
   // "todos", el resto de los clientes solo tiene la pestaña "sesion" ---
   const [tabPedidos, setTabPedidos] = useState(esAdmin ? "todos" : "sesion");
+
+  const cargarMisPedidos = useCallback(async () => {
+    setMisPedidosCargando(true);
+    setMisPedidosError("");
+    try {
+      const { data } = await client.get("/pedidos/mios");
+      setMisPedidos(data);
+    } catch (err) {
+      setMisPedidosError(
+        err.response?.status === 401
+          ? "Tu sesión expiró. Volvé a iniciar sesión."
+          : "No se pudo cargar tu historial de pedidos."
+      );
+    } finally {
+      setMisPedidosCargando(false);
+    }
+  }, []);
+
+  // Se carga apenas el usuario queda disponible, y de nuevo si cambia la
+  // cuenta logueada en la misma pestaña (logout + login de otro usuario).
+  useEffect(() => {
+    if (usuario?.sub) {
+      cargarMisPedidos();
+    } else {
+      setMisPedidos([]);
+    }
+  }, [usuario?.sub, cargarMisPedidos]);
 
   // --- Todos los pedidos (solo admin) ---
   const [todosPedidos, setTodosPedidos] = useState([]);
@@ -121,22 +129,13 @@ export default function Catalogo() {
       });
 
       toast.success(`Pedido confirmado: ${cantidad} × ${articulo.nombre}`);
-      const nuevo = {
-        pedidoId: data.pedidoId,
-        nombre: articulo.nombre,
-        cantidad,
-        // se usan los valores que devuelve el backend (precio histórico e
-        // importe total ya calculados) en vez de recalcularlos en el cliente
-        precioUnitario: data.precioUnitario ?? articulo.precio,
-        importeTotal: data.importeTotal ?? articulo.precio * cantidad,
-        fecha: new Date().toISOString(),
-      };
-      setHistorial((h) => {
-        const actualizado = [nuevo, ...h].slice(0, 10);
-        guardarHistorial(historialKey, actualizado);
+      setRecienCreados((set) => {
+        const actualizado = new Set(set);
+        actualizado.add(data.pedidoId);
         return actualizado;
       });
       cargarCatalogo(); // refresca el stock mostrado tras la reserva
+      cargarMisPedidos(); // refleja el pedido recién hecho en tu historial real
       if (esAdmin && tabPedidos === "todos") {
         cargarTodosPedidos(); // refleja el pedido recién hecho en el listado global
       }
@@ -166,11 +165,16 @@ export default function Catalogo() {
     paginaSegura * PEDIDOS_POR_PAGINA
   );
 
-  const mostrarBoxPedidos = esAdmin || historial.length > 0;
+  const mostrarBoxPedidos =
+    esAdmin || misPedidos.length > 0 || misPedidosCargando || !!misPedidosError;
 
-  // Pedidos creados en esta sesión: el badge de blockchain espera a que aparezcan
-  // en la cola en vez de mostrarlos como "Sin registro" (ver BlockchainBadge).
-  const idsSesion = new Set(historial.map((h) => h.pedidoId));
+  const claveFechaPropios = misPedidos.length > 0
+    ? Object.keys(misPedidos[0]).find((k) => /fecha|creado|created/i.test(k))
+    : null;
+
+  function nombreArticulo(articuloId) {
+    return articulos.find((a) => a.id === articuloId)?.nombre ?? `Artículo #${articuloId}`;
+  }
 
   return (
     <div className="container">
@@ -227,15 +231,19 @@ export default function Catalogo() {
               </button>
             </div>
           ) : (
-            <h2 style={{ marginTop: 0, fontSize: "1.1rem" }}>Tus pedidos de esta sesión</h2>
+            <h2 style={{ marginTop: 0, fontSize: "1.1rem" }}>Tus pedidos</h2>
           )}
 
           {tabPedidos === "sesion" || !esAdmin ? (
-            historial.length === 0 ? (
-              <p style={{ fontSize: "0.9rem", color: "var(--color-texto-suave)" }}>
-                Todavía no hiciste ningún pedido en esta sesión.
-              </p>
-            ) : (
+            <>
+              {misPedidosError && <div className="alert alert-error">{misPedidosError}</div>}
+              {misPedidosCargando ? (
+                <Spinner />
+              ) : misPedidos.length === 0 ? (
+                <p style={{ fontSize: "0.9rem", color: "var(--color-texto-suave)" }}>
+                  Todavía no hiciste ningún pedido.
+                </p>
+              ) : (
               <div style={{ overflowX: "auto" }}>
                 <table className="table">
                   <thead>
@@ -245,26 +253,33 @@ export default function Catalogo() {
                       <th>Cantidad</th>
                       <th>Precio unitario</th>
                       <th>Total</th>
-                      <th>Fecha</th>
+                      {claveFechaPropios && <th>Fecha</th>}
                       <th>Blockchain</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {historial.map((p) => (
-                      <tr key={p.pedidoId}>
-                        <td>{p.pedidoId}</td>
-                        <td>{p.nombre}</td>
+                    {misPedidos.map((p) => (
+                      <tr key={p.id}>
+                        <td>{p.id}</td>
+                        <td>{nombreArticulo(p.articulo_id)}</td>
                         <td>{p.cantidad}</td>
-                        <td>${Number(p.precioUnitario).toFixed(2)}</td>
-                        <td>${Number(p.importeTotal).toFixed(2)}</td>
-                        <td>{formatearFecha(p.fecha)}</td>
-                        <td><BlockchainBadge pedidoId={p.pedidoId} esAdmin={esAdmin} reciente /></td>
+                        <td>${Number(p.precio_historico).toFixed(2)}</td>
+                        <td>${Number(p.importe_total).toFixed(2)}</td>
+                        {claveFechaPropios && <td>{formatearFecha(p[claveFechaPropios])}</td>}
+                        <td>
+                          <BlockchainBadge
+                            pedidoId={p.id}
+                            esAdmin={esAdmin}
+                            reciente={recienCreados.has(p.id)}
+                          />
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            )
+              )}
+            </>
           ) : (
             <>
               {todosError && <div className="alert alert-error">{todosError}</div>}
@@ -307,7 +322,7 @@ export default function Catalogo() {
                             <td>${Number(p.precio_historico).toFixed(2)}</td>
                             <td>${Number(p.importe_total).toFixed(2)}</td>
                             {claveFecha && <td>{formatearFecha(p[claveFecha])}</td>}
-                            <td><BlockchainBadge pedidoId={p.id} esAdmin reciente={idsSesion.has(p.id)} /></td>
+                            <td><BlockchainBadge pedidoId={p.id} esAdmin reciente={recienCreados.has(p.id)} /></td>
                           </tr>
                         ))}
                       </tbody>
